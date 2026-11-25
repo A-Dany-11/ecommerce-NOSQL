@@ -1,0 +1,26 @@
+
+# Environnements virtuels Python
+venv/
+.venv/
+
+# Fichiers temporaires Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Variables d'environnement et secrets
+.env
+.env.*
+!.env.example
+
+# Configuration locale VS Code
+.vscode/
+
+# Fichiers de logs
+*.log
+
+# Cache des tests
+.pytest_cache/
+
+# Fichiers temporaires Windows
+Thumbs.db
