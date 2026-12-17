@@ -1,165 +1,80 @@
-from pymongo import MongoClient
-from faker import Faker
+"""Generate synthetic orders up to a target; dry-run unless --apply is passed."""
+import argparse
+import os
 import random
-from datetime import timezone
-from pprint import pprint
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from bson import ObjectId
+from faker import Faker
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 fake = Faker("fr_FR")
-
-client = MongoClient(
-    "mongodb://localhost:27017/",
-    serverSelectionTimeoutMS=5000
-)
-
-db = client["ecommerce_db"]
-
-products_collection = db["products"]
-orders_collection = db["orders"]
-
 TARGET_ORDERS = 500
-DRY_RUN = True
-
 STATUSES = ["delivered", "pending", "cancelled"]
 STATUS_WEIGHTS = [80, 15, 5]
 
-products = list(products_collection.find(
-    {},
-    {
-        "_id": 1,
-        "name": 1,
-        "price": 1,
-        "stock": 1
-    }
-))
 
-print("Nombre de produits disponibles :", len(products))
-
-pprint(products[:3])
-
-existing_count = orders_collection.count_documents({})
-
-remaining_count = max(0, TARGET_ORDERS - existing_count)
-
-print("Commandes existantes :", existing_count)
-print("Commandes à générer :", remaining_count)
-#00000000000000000
-if not products:
-    raise RuntimeError(
-        "Impossible de sélectionner des produits : la collection products est vide."
-    )
-
-number_of_products = random.randint(1, min(5, len(products)))
-
-selected_products = random.sample(
-    products,
-    k=number_of_products
-)
-
-print("\nNombre de produits sélectionnés :", number_of_products)
-print("Produits sélectionnés pour une commande test :")
-pprint(selected_products)
-#00000000000000000
-items = []
-
-if not products:
-    raise RuntimeError(
-        "Impossible de générer des commandes : la collection products est vide."
-    )
+def generate_order(order_number, products):
+    selected = random.sample(products, random.randint(1, min(5, len(products))))
+    items = [{"product_id": p["_id"], "quantity": random.randint(1, 5),
+              "unit_price": p["price"]} for p in selected]
+    total = sum((Decimal(str(i["unit_price"])) * i["quantity"] for i in items), Decimal("0"))
+    return {"order_number": f"CMD-{order_number:04d}", "items": items,
+            "total": float(total), "status": random.choices(STATUSES, STATUS_WEIGHTS)[0],
+            "created_at": fake.date_time_between(start_date="-1y", end_date="now", tzinfo=timezone.utc)}
 
 
-def generate_order(order_number, available_products):
-    number_of_items = random.randint(
-        1,
-        min(5, len(available_products))
-    )
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply", action="store_true", help="Insert missing orders (default is simulation)")
+    args = parser.parse_args()
+    client = MongoClient(os.getenv("MONGODB_URI", "mongodb://localhost:27017/"), serverSelectionTimeoutMS=4000)
+    try:
+        client.admin.command("ping")
+        db = client[os.getenv("MONGODB_DATABASE", "ecommerce_db")]
+        orders, products_col = db.orders, db.products
+        products = list(products_col.find({}, {"_id": 1, "price": 1}))
+        existing_count = orders.count_documents({})
+        remaining = max(0, TARGET_ORDERS - existing_count)
+        existing_numbers = [
+            int(doc["order_number"][4:])
+            for doc in orders.find({"order_number": {"$regex": r"^CMD-[0-9]+$"}}, {"order_number": 1})
+        ]
+        start = max([existing_count, *existing_numbers], default=existing_count) + 1
 
-    selected_products = random.sample(
-        available_products,
-        k=number_of_items
-    )
-
-    items = []
-
-    for product in selected_products:
-        quantity = random.randint(1, 5)
-
-        item = {
-            "product_id": product["_id"],
-            "quantity": quantity,
-            "unit_price": product["price"]
-        }
-
-        items.append(item)
-
-    total = sum(
-        item["unit_price"] * item["quantity"]
-        for item in items
-    )
-
-    status = random.choices(
-        STATUSES,
-        weights=STATUS_WEIGHTS,
-        k=1
-    )[0]
-
-    created_at = fake.date_time_between(
-        start_date="-1y",
-        end_date="now",
-        tzinfo=timezone.utc
-    )
-
-    return {
-        "order_number": f"CMD-{order_number:04d}",
-        "items": items,
-        "total": total,
-        "status": status,
-        "created_at": created_at
-    }
-
-
-new_orders = []
-
-for index in range(remaining_count):
-    order_number = existing_count + index + 1
-    order = generate_order(order_number, products)
-    new_orders.append(order)
+        if remaining and not products:
+            raise RuntimeError("Aucun produit disponible pour générer les commandes.")
+        planned = [generate_order(start + i, products) for i in range(remaining)]
+        print(f"Catégories: {db.categories.count_documents({})} | Produits: {len(products)} | Commandes existantes: {existing_count}")
+        print(f"Cible: {TARGET_ORDERS} | Commandes à ajouter: {len(planned)} | Mode: {'INSERTION' if args.apply else 'SIMULATION'}")
+        if planned:
+            first = planned[0].copy()
+            first["items"] = [{**i, "product_id": str(i["product_id"])} for i in first["items"]]
+            print("Aperçu (1 commande):", first)
+        print("Statuts prévus:", {s: sum(o["status"] == s for o in planned) for s in STATUSES})
+        if args.apply and planned:
+            # Check existing duplicates before attempting the required unique index.
+            dup = list(orders.aggregate([{"$group": {"_id": "$order_number", "n": {"$sum": 1}}},
+                                         {"$match": {"n": {"$gt": 1}}}, {"$limit": 5}]))
+            if dup:
+                raise RuntimeError(f"Doublons order_number préexistants; aucune correction automatique: {dup}")
+            orders.create_index("order_number", unique=True)
+            try:
+                orders.insert_many(planned, ordered=True)
+            except DuplicateKeyError as exc:
+                raise RuntimeError("Conflit d'identifiant: aucune commande existante supprimée; relancer après inspection.") from exc
+            print("Total vérifié après insertion:", orders.count_documents({}))
+        elif not args.apply:
+            print("Simulation: aucune insertion effectuée.")
+        else:
+            print("Cible atteinte ou dépassée: aucune insertion effectuée.")
+    except PyMongoError as exc:
+        raise SystemExit(f"MongoDB indisponible ou erreur MongoDB: {exc}")
+    finally:
+        client.close()
 
 
-print("\nCommandes préparées :", len(new_orders))
-
-if new_orders:
-    print("\nAperçu de la première commande :")
-    pprint(new_orders[0])
-
-    status_counts = {
-        status: sum(
-            1 for order in new_orders
-            if order["status"] == status
-        )
-        for status in STATUSES
-    }
-
-    print("\nRépartition des statuts :")
-    pprint(status_counts)
-
-    if DRY_RUN:
-        print("\nMode test actif : aucune commande n'a été insérée.")
-    else:
-        index_name = orders_collection.create_index(
-            "order_number",
-            unique=True
-        )
-        print("Index unique utilisé :", index_name)
-
-        result = orders_collection.insert_many(new_orders)
-
-        print("Commandes insérées :", len(result.inserted_ids))
-        print(
-            "Nombre total de commandes :",
-            orders_collection.count_documents({})
-        )
-else:
-    print("Aucune commande à ajouter : l'objectif est déjà atteint.")
-
-
-client.close()
+if __name__ == "__main__":
+    main()
