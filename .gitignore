@@ -22,5 +22,15 @@ __pycache__/
 # Cache des tests
 .pytest_cache/
 
+# Fichiers intermédiaires LaTeX
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.toc
+docs/*.nav
+docs/*.snm
+docs/*.vrb
+docs/*.synctex.gz
+
 # Fichiers temporaires Windows
 Thumbs.db
